@@ -20,6 +20,8 @@ class Sandbox
 
   class TimeoutError < ExecutionError; end
 
+  attr_reader :startup_seconds
+
   # The directory is captured at construction time. The image must contain Ruby.
   def initialize(directory: Dir.pwd, image: "ruby:#{RUBY_VERSION}-alpine", timeout_seconds: 10)
     @directory = File.realpath(directory)
@@ -35,10 +37,14 @@ class Sandbox
       '--memory', '256m', '--pids-limit', '64', '--cpus', '1',
       @image, 'sleep', 'infinity'
     ]
+    started_at_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     _stdout, stderr, status = Open3.capture3(*command)
+    @startup_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at_seconds
     raise ExecutionError.new('Sandbox startup failed', stderr: stderr, status: status.exitstatus) unless status.success?
 
     ObjectSpace.define_finalizer(self, self.class.finalizer(@container_name))
+    report_startup
+    report_image_size
   end
 
   def self.finalizer(container_name)
@@ -49,10 +55,10 @@ class Sandbox
   end
 
   def close
-    puts "[Sandbox] close: @closed=#{closed}"
+    puts "[Sandbox] close: @closed=#{@closed}"
     return if @closed
 
-    puts "[Sandbox] close: rm'ing #{container_name}"
+    puts "[Sandbox] close: rm'ing #{@container_name}"
     _stdout, stderr, status = Open3.capture3('docker', 'rm', '-f', @container_name)
 
     raise ExecutionError.new('Sandbox cleanup failed', stderr: stderr, status: status.exitstatus) unless status.success?
@@ -60,6 +66,43 @@ class Sandbox
     @closed = true
     ObjectSpace.undefine_finalizer(self)
     puts '[Sandbox] close: complete'
+  end
+
+  # Returns a single snapshot of Docker's stats as a hash with string keys.
+  def stats
+    raise ExecutionError, 'Sandbox is closed' if @closed
+
+    stdout, stderr, status = Open3.capture3(
+      'docker', 'stats', '--no-stream', '--format', 'json', @container_name
+    )
+    unless status.success?
+      raise ExecutionError.new('Sandbox stats unavailable', stderr: stderr, status: status.exitstatus)
+    end
+
+    JSON.parse(stdout)
+  rescue JSON::ParserError => e
+    raise ExecutionError.new("Invalid Docker stats response: #{e.message}", stderr: stderr, status: status.exitstatus)
+  end
+
+  # Returns Docker's reported image size, including shared layers, in bytes.
+  def image_size_bytes
+    raise ExecutionError, 'Sandbox is closed' if @closed
+
+    image_id, stderr, status = Open3.capture3(
+      'docker', 'container', 'inspect', '--format', '{{.Image}}', @container_name
+    )
+    unless status.success?
+      raise ExecutionError.new('Sandbox image ID unavailable', stderr: stderr, status: status.exitstatus)
+    end
+
+    size_bytes, stderr, status = Open3.capture3(
+      'docker', 'image', 'inspect', '--format', '{{.Size}}', image_id.strip
+    )
+    unless status.success? && size_bytes.strip.match?(/\A[0-9]+\z/)
+      raise ExecutionError.new('Sandbox image size unavailable', stderr: stderr, status: status.exitstatus)
+    end
+
+    size_bytes.to_i
   end
 
   # Returns a Result containing the JSON-compatible expression value and stdout.
@@ -112,6 +155,20 @@ class Sandbox
   end
 
   private
+
+  def report_startup
+    warn format('[Sandbox] Started in %.3f s', startup_seconds)
+    used_memory, limit = stats['MemUsage'].to_s.split(' / ', 2)
+    warn "[Sandbox] Idle RAM: #{limit && limit != '0B' ? used_memory : 'unavailable'}"
+  rescue ExecutionError => e
+    warn "[Sandbox] #{e.message}"
+  end
+
+  def report_image_size
+    warn "[Sandbox] Image size: #{image_size_bytes} bytes"
+  rescue ExecutionError => e
+    warn "[Sandbox] #{e.message}"
+  end
 
   def json_value?(value, ancestors = [])
     case value
